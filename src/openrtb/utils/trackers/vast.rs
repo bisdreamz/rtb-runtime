@@ -8,9 +8,10 @@ use std::io::Cursor;
 /// VAST tracking event URLs to inject into a VAST video document
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default, Builder)]
 pub struct VastTrackers {
-    /// Fired when impression occurs
+    /// Fired when impression occurs. One `<Impression>` element is written
+    /// per URL, in this order
     #[builder(default)]
-    pub impression: Option<String>,
+    pub impression: Vec<String>,
 
     /// Fired when an error occurs
     #[builder(default)]
@@ -113,7 +114,7 @@ enum AdContainerKind {
 
 struct AdContainerState<'a> {
     kind: AdContainerKind,
-    impression: Option<&'a str>,
+    impression: &'a [String],
     error: Option<&'a str>,
     impression_injected: bool,
     error_injected: bool,
@@ -124,7 +125,7 @@ impl<'a> AdContainerState<'a> {
     fn new(kind: AdContainerKind, trackers: &'a VastTrackers) -> Self {
         Self {
             kind,
-            impression: trackers.impression.as_deref(),
+            impression: &trackers.impression,
             error: trackers.error.as_deref(),
             impression_injected: false,
             error_injected: false,
@@ -133,7 +134,7 @@ impl<'a> AdContainerState<'a> {
     }
 
     fn has_pending(&self) -> bool {
-        (self.impression.is_some() && !self.impression_injected)
+        (!self.impression.is_empty() && !self.impression_injected)
             || (self.error.is_some() && !self.error_injected)
     }
 
@@ -147,12 +148,12 @@ impl<'a> AdContainerState<'a> {
             return Ok(());
         }
 
-        if let Some(url) = self.impression {
-            if !self.impression_injected {
+        if !self.impression.is_empty() && !self.impression_injected {
+            for url in self.impression {
                 write_element(writer, "Impression", url)?;
-                self.impression_injected = true;
-                *impression_injected = true;
             }
+            self.impression_injected = true;
+            *impression_injected = true;
         }
 
         if let Some(url) = self.error {
@@ -328,7 +329,7 @@ pub fn inject_vast_trackers(vast_xml: &str, trackers: &VastTrackers) -> Result<S
         bail!("No InLine or Wrapper tag found in VAST XML");
     }
 
-    if trackers.impression.is_some() && !impression_injected {
+    if !trackers.impression.is_empty() && !impression_injected {
         bail!(
             "Impression tracker was provided but could not be injected - VAST structure may be invalid"
         );
@@ -459,7 +460,7 @@ mod tests {
     #[test]
     fn test_inject_impression_inline() {
         let trackers = VastTrackersBuilder::default()
-            .impression(Some("https://billing.example.com/imp?id=123".to_string()))
+            .impression(vec!["https://billing.example.com/imp?id=123".to_string()])
             .build()
             .unwrap();
 
@@ -474,7 +475,7 @@ mod tests {
     #[test]
     fn test_impression_preserves_header_order() {
         let trackers = VastTrackersBuilder::default()
-            .impression(Some("https://billing.example.com/imp?id=order".to_string()))
+            .impression(vec!["https://billing.example.com/imp?id=order".to_string()])
             .build()
             .unwrap();
 
@@ -491,9 +492,37 @@ mod tests {
     }
 
     #[test]
+    fn test_inject_multiple_impressions_in_order() {
+        let trackers = VastTrackersBuilder::default()
+            .impression(vec![
+                "https://billing.example.com/imp?id=first".to_string(),
+                "https://ivt.example.com/imp?id=second".to_string(),
+            ])
+            .build()
+            .unwrap();
+
+        for vast in [VAST_INLINE, VAST_WRAPPER] {
+            let result = inject_vast_trackers(vast, &trackers).unwrap();
+
+            let first_pos = result
+                .find(
+                    "<Impression><![CDATA[https://billing.example.com/imp?id=first]]></Impression>",
+                )
+                .unwrap();
+            let second_pos = result
+                .find("<Impression><![CDATA[https://ivt.example.com/imp?id=second]]></Impression>")
+                .unwrap();
+
+            assert!(first_pos < second_pos);
+            assert_eq!(result.matches("id=first").count(), 1);
+            assert_eq!(result.matches("id=second").count(), 1);
+        }
+    }
+
+    #[test]
     fn test_inject_impression_wrapper() {
         let trackers = VastTrackersBuilder::default()
-            .impression(Some("https://billing.example.com/imp?id=456".to_string()))
+            .impression(vec!["https://billing.example.com/imp?id=456".to_string()])
             .build()
             .unwrap();
 
@@ -508,9 +537,9 @@ mod tests {
     #[test]
     fn test_wrapper_impression_after_vast_ad_tag_uri() {
         let trackers = VastTrackersBuilder::default()
-            .impression(Some(
+            .impression(vec![
                 "https://billing.example.com/imp?id=wrapper-order".to_string(),
-            ))
+            ])
             .build()
             .unwrap();
 
@@ -601,7 +630,7 @@ mod tests {
     #[test]
     fn test_inject_all_trackers() {
         let trackers = VastTrackersBuilder::default()
-            .impression(Some("https://billing.example.com/imp".to_string()))
+            .impression(vec!["https://billing.example.com/imp".to_string()])
             .error(Some("https://billing.example.com/error".to_string()))
             .start(Some("https://billing.example.com/start".to_string()))
             .complete(Some("https://billing.example.com/complete".to_string()))
@@ -640,7 +669,7 @@ mod tests {
 </VAST>"#;
 
         let trackers = VastTrackersBuilder::default()
-            .impression(Some("https://example.com/imp".to_string()))
+            .impression(vec!["https://example.com/imp".to_string()])
             .build()
             .unwrap();
 
@@ -658,7 +687,7 @@ mod tests {
     #[test]
     fn test_valid_xml_output() {
         let trackers = VastTrackersBuilder::default()
-            .impression(Some("https://billing.example.com/imp".to_string()))
+            .impression(vec!["https://billing.example.com/imp".to_string()])
             .build()
             .unwrap();
 
@@ -681,7 +710,7 @@ mod tests {
         // URLs with & and other special chars should be in CDATA, not entity-encoded
         let url = "https://billing.example.com/imp?id=123&pub=456&cat=video";
         let trackers = VastTrackersBuilder::default()
-            .impression(Some(url.to_string()))
+            .impression(vec![url.to_string()])
             .build()
             .unwrap();
 
@@ -714,7 +743,7 @@ mod tests {
     #[test]
     fn test_nonlinear_impression() {
         let trackers = VastTrackersBuilder::default()
-            .impression(Some("https://billing.example.com/imp".to_string()))
+            .impression(vec!["https://billing.example.com/imp".to_string()])
             .build()
             .unwrap();
 
@@ -745,7 +774,7 @@ mod tests {
     #[test]
     fn test_nonlinear_with_impression_and_click() {
         let trackers = VastTrackersBuilder::default()
-            .impression(Some("https://billing.example.com/imp".to_string()))
+            .impression(vec!["https://billing.example.com/imp".to_string()])
             .click_tracking(Some("https://billing.example.com/click".to_string()))
             .build()
             .unwrap();
@@ -761,7 +790,7 @@ mod tests {
     #[test]
     fn test_video_events_skipped_for_nonlinear() {
         let trackers = VastTrackersBuilder::default()
-            .impression(Some("https://billing.example.com/imp".to_string()))
+            .impression(vec!["https://billing.example.com/imp".to_string()])
             .start(Some("https://billing.example.com/start".to_string()))
             .complete(Some("https://billing.example.com/complete".to_string()))
             .build()
@@ -800,7 +829,7 @@ mod tests {
     #[test]
     fn test_adds_to_existing_trackers() {
         let trackers = VastTrackersBuilder::default()
-            .impression(Some("https://billing.example.com/imp".to_string()))
+            .impression(vec!["https://billing.example.com/imp".to_string()])
             .start(Some("https://billing.example.com/start".to_string()))
             .build()
             .unwrap();
