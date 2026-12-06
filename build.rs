@@ -213,11 +213,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ext_fields = collect_ext_field_info(&descriptor_set)?;
     let serde_path = out_dir.join("com.iabtechlab.openrtb.v2.serde.rs");
     patch_pbjson_bool_handling(&serde_path, &bool_fields.all, &bool_fields.optional)?;
+    patch_json_readers(&serde_path)?;
     patch_inline_hints(&serde_path)?;
 
     let proto_path = out_dir.join("com.iabtechlab.openrtb.v2.rs");
     patch_ext_wrapper(&proto_path, &ext_fields)?;
 
+    Ok(())
+}
+
+/// Keep pbjson's Option and repeated-field handling, substituting only the
+/// scalar reader and the extension reader on BidRequest.Imp.
+fn patch_json_readers(serde_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut source = fs::read_to_string(serde_path)?;
+    let start = source
+        .find("impl serde::Serialize for BidRequest {")
+        .ok_or("missing generated BidRequest")?;
+    let end = source
+        .find("impl serde::Serialize for BidResponse {")
+        .ok_or("missing generated BidResponse")?;
+    let requests = source
+        .get(start..end)
+        .ok_or("unexpected generated type order")?;
+    let numeric = "::pbjson::private::NumberDeserialize";
+    if !requests.contains(numeric) {
+        return Err("pbjson numeric request field reader changed".into());
+    }
+    let replacement = requests.replace(numeric, "crate::compat::number::NumberDeserialize");
+    source.replace_range(start..end, &replacement);
+    let start = source
+        .find("impl<'de> serde::Deserialize<'de> for bid_request::Imp {")
+        .ok_or("missing generated impression reader")?;
+    let end = start
+        + source[start..]
+            .find("\n}")
+            .ok_or("unterminated impression reader")?;
+    let field = "ext__ = map_.next_value()?;";
+    let body = &source[start..end];
+    if body.matches(field).count() != 1 {
+        return Err("generated impression extension field changed".into());
+    }
+    let replacement = body.replace(
+        field,
+        "ext__ = map_.next_value::<Option<crate::compat::imp_ext::ImpExt>>()?.map(|ext| ext.0);",
+    );
+    source.replace_range(start..end, &replacement);
+    fs::write(serde_path, source)?;
     Ok(())
 }
 
