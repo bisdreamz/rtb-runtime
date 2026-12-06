@@ -23,6 +23,7 @@ use std::cell::RefCell;
 
 #[cfg(feature = "simd-json")]
 thread_local! {
+    static JSON_BUFFERS: RefCell<simd_json::Buffers> = RefCell::default();
     static DECOMPRESSOR: RefCell<libdeflater::Decompressor> =
         RefCell::new(libdeflater::Decompressor::new());
 }
@@ -206,14 +207,21 @@ where
             };
             let decoded_bytes = final_body.len();
 
-            let value = simd_json::from_slice(final_body.as_mut()).map_err(|error| {
-                let decoded = if is_gzip {
-                    decompress_gzip(&body).map(BytesMut::freeze).unwrap_or(body)
-                } else {
-                    body
-                };
-                FastJsonError::Parse(error, decoded)
-            })?;
+            let value = JSON_BUFFERS
+                .with(|buffers| match buffers.try_borrow_mut() {
+                    Ok(mut buffers) => {
+                        simd_json::serde::from_slice_with_buffers(&mut final_body, &mut buffers)
+                    }
+                    Err(_) => simd_json::from_slice(&mut final_body),
+                })
+                .map_err(|error| {
+                    let decoded = if is_gzip {
+                        decompress_gzip(&body).map(BytesMut::freeze).unwrap_or(body)
+                    } else {
+                        body
+                    };
+                    FastJsonError::Parse(error, decoded)
+                })?;
             Ok(FastJson {
                 value,
                 body_stats: BodyStats {
